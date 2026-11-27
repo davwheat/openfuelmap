@@ -71,8 +71,13 @@ const STATS_MAX_RANGE_DAYS = 365;
  * Completed days are rebuilt from price history in chunks so that a cold
  * daily_price_stats table (or a long outage) heals over several syncs instead
  * of putting one enormous query in front of a single run.
+ *
+ * A week of rows for six fuel types also fits in one write batch, which D1
+ * applies atomically. A larger chunk was left half written when D1 rejected
+ * its later batches, and it was then retried in full on every sync without
+ * ever advancing.
  */
-const DAILY_STATS_MAX_BACKFILL_DAYS = 30;
+const DAILY_STATS_MAX_BACKFILL_DAYS = 7;
 
 const DAILY_STATS_PROGRESS_KEY = "daily-stats:finalised-through:v1";
 
@@ -150,103 +155,111 @@ export async function computePricePercentiles(
 }
 
 /**
- * Rebuilds the aggregate for a range of completed days from price history.
+ * Rebuilds both aggregates for a range of completed days from price history.
  *
  * Reconstructs which price was in effect at each station on each day, so it
  * has to walk history -- the expensive path, and the reason results are stored
  * rather than recomputed. Callers keep the range short.
  *
+ * D1 throttles a database that does too much work inside a 10 second window.
+ * A heavier version of this query was followed by rejected writes on every
+ * sync, so the query is shaped to stay small as history grows:
+ *
+ * - The history walk reads only the columns in idx_fuel_prices_unique. Price
+ *   and station status are looked up afterwards, for the few periods that
+ *   overlap the range instead of for every row ever recorded.
+ * - Those periods are materialised before the join against the date series.
+ *   Otherwise each date rescans the whole history.
+ * - Both statistics come from the same pass.
+ *
  * Rows that take effect after the range cannot be in effect during it. They
- * are excluded from the scan, which is what makes backfilling an early chunk
- * cheaper than a late one; dropping them cannot shorten a period inside the
+ * are excluded from the scan; dropping them cannot shorten a period inside the
  * range, only one that already extends past its end.
  */
 export async function computeDailyStatsForRange(
   db: D1Database,
-  stat: DailyStat,
   from: string,
   to: string,
-): Promise<DailyPriceStat[]> {
-  const sharedCtes = `
-    RECURSIVE dates(date) AS (
-      SELECT ?
-      UNION ALL
-      SELECT DATE(date, '+1 day') FROM dates WHERE date < ?
-    ),
-    price_periods AS (
-      SELECT
-        fp.fuel_type,
-        fp.price,
-        DATE(fp.price_change_effective_timestamp) AS start_date,
-        COALESCE(
-          DATE(LEAD(fp.price_change_effective_timestamp) OVER (
-            PARTITION BY fp.node_id, fp.fuel_type
-            ORDER BY fp.price_change_effective_timestamp
-          )),
-          DATE('now', '+1 day')
-        ) AS end_date
-      FROM fuel_prices fp
-      JOIN forecourts f ON f.node_id = fp.node_id AND f.is_active = 1
-      WHERE fp.price_change_effective_timestamp < DATE(?, '+1 day')
-    )`;
-
-  const sql =
-    stat === "trimmed_mean"
-      ? `WITH ${sharedCtes},
-         daily_prices AS (
-           SELECT
-             d.date,
-             pp.fuel_type,
-             pp.price,
-             PERCENT_RANK() OVER (
-               PARTITION BY pp.fuel_type, d.date
-               ORDER BY pp.price
-             ) AS pct
-           FROM dates d
-           JOIN price_periods pp ON d.date >= pp.start_date AND d.date < pp.end_date
-         )
+): Promise<StoredStat[]> {
+  const rows = await db
+    .prepare(
+      `WITH RECURSIVE dates(date) AS (
+         SELECT ?1
+         UNION ALL
+         SELECT DATE(date, '+1 day') FROM dates WHERE date < ?2
+       ),
+       price_periods AS (
          SELECT
-           date,
-           fuel_type,
-           ROUND(AVG(price), 1) AS price
-         FROM daily_prices
-         WHERE pct >= ${PRICE_PERCENTILE_LOW} AND pct <= ${PRICE_PERCENTILE_HIGH}
-         GROUP BY fuel_type, date
-         ORDER BY date, fuel_type`
-      : `WITH ${sharedCtes},
-         daily_prices AS (
-           SELECT
-             d.date,
-             pp.fuel_type,
-             pp.price,
-             ROW_NUMBER() OVER (
-               PARTITION BY pp.fuel_type, d.date
-               ORDER BY pp.price
-             ) AS rn,
-             COUNT(*) OVER (
-               PARTITION BY pp.fuel_type, d.date
-             ) AS cnt
-           FROM dates d
-           JOIN price_periods pp ON d.date >= pp.start_date AND d.date < pp.end_date
-         )
+           fp.id,
+           fp.node_id,
+           DATE(fp.price_change_effective_timestamp) AS start_date,
+           COALESCE(
+             DATE(LEAD(fp.price_change_effective_timestamp) OVER (
+               PARTITION BY fp.node_id, fp.fuel_type
+               ORDER BY fp.price_change_effective_timestamp
+             )),
+             DATE('now', '+1 day')
+           ) AS end_date
+         FROM fuel_prices fp
+         WHERE fp.price_change_effective_timestamp < DATE(?2, '+1 day')
+       ),
+       periods_in_range AS MATERIALIZED (
+         SELECT fp.fuel_type, fp.price, pp.start_date, pp.end_date
+         FROM price_periods pp
+         JOIN fuel_prices fp ON fp.id = pp.id
+         JOIN forecourts f ON f.node_id = pp.node_id AND f.is_active = 1
+         WHERE pp.end_date > ?1 AND pp.start_date <= ?2
+       ),
+       daily_prices AS (
          SELECT
-           date,
-           fuel_type,
-           ROUND(AVG(price), 1) AS price
-         FROM daily_prices
-         WHERE rn IN ((cnt + 1) / 2, (cnt + 2) / 2)
-         GROUP BY fuel_type, date
-         ORDER BY date, fuel_type`;
+           d.date,
+           pp.fuel_type,
+           pp.price,
+           ROW_NUMBER() OVER by_price AS rn,
+           COUNT(*) OVER (PARTITION BY pp.fuel_type, d.date) AS cnt,
+           PERCENT_RANK() OVER by_price AS pct
+         FROM dates d
+         JOIN periods_in_range pp ON d.date >= pp.start_date AND d.date < pp.end_date
+         WINDOW by_price AS (PARTITION BY pp.fuel_type, d.date ORDER BY pp.price)
+       )
+       SELECT
+         date,
+         fuel_type,
+         ROUND(AVG(CASE WHEN rn IN ((cnt + 1) / 2, (cnt + 2) / 2) THEN price END), 1) AS median,
+         ROUND(AVG(CASE WHEN pct >= ?3 AND pct <= ?4 THEN price END), 1) AS trimmed_mean
+       FROM daily_prices
+       GROUP BY fuel_type, date
+       ORDER BY date, fuel_type`,
+    )
+    .bind(from, to, PRICE_PERCENTILE_LOW, PRICE_PERCENTILE_HIGH)
+    .all<DailyAggregateRow>();
 
-  const rows = await db.prepare(sql).bind(from, to, to).all<DailyPriceStat>();
-  return rows.results;
+  return rows.results.flatMap(toStoredStats);
 }
 
-interface StoredStat {
+export interface StoredStat {
   stat: DailyStat;
   date: string;
   fuel_type: string;
   price: number;
+}
+
+interface DailyAggregateRow {
+  date: string;
+  fuel_type: string;
+  median: number | null;
+  trimmed_mean: number | null;
+}
+
+function toStoredStats(row: DailyAggregateRow): StoredStat[] {
+  const stats: StoredStat[] = [];
+  for (const stat of DAILY_STATS) {
+    const price = row[stat];
+    if (price != null) {
+      stats.push({ stat, date: row.date, fuel_type: row.fuel_type, price });
+    }
+  }
+  return stats;
 }
 
 /**
@@ -285,32 +298,9 @@ async function computeCurrentDayStats(db: D1Database): Promise<StoredStat[]> {
        GROUP BY fuel_type`,
     )
     .bind(PRICE_PERCENTILE_LOW, PRICE_PERCENTILE_HIGH)
-    .all<{
-      fuel_type: string;
-      median: number | null;
-      trimmed_mean: number | null;
-    }>();
+    .all<Omit<DailyAggregateRow, "date">>();
 
-  const stats: StoredStat[] = [];
-  for (const row of rows.results) {
-    if (row.median != null) {
-      stats.push({
-        stat: "median",
-        date,
-        fuel_type: row.fuel_type,
-        price: row.median,
-      });
-    }
-    if (row.trimmed_mean != null) {
-      stats.push({
-        stat: "trimmed_mean",
-        date,
-        fuel_type: row.fuel_type,
-        price: row.trimmed_mean,
-      });
-    }
-  }
-  return stats;
+  return rows.results.flatMap((row) => toStoredStats({ date, ...row }));
 }
 
 async function writeDailyStats(
@@ -412,11 +402,7 @@ async function finaliseCompletedDays(
   const chunkEnd = addDays(from, DAILY_STATS_MAX_BACKFILL_DAYS - 1);
   const to = chunkEnd < yesterday ? chunkEnd : yesterday;
 
-  const stats: StoredStat[] = [];
-  for (const stat of DAILY_STATS) {
-    const computed = await computeDailyStatsForRange(db, stat, from, to);
-    for (const row of computed) stats.push({ stat, ...row });
-  }
+  const stats = await computeDailyStatsForRange(db, from, to);
 
   await writeDailyStats(db, stats);
   await setLastSync(kv, DAILY_STATS_PROGRESS_KEY, to);
@@ -430,11 +416,20 @@ async function finaliseCompletedDays(
 async function refreshDailyStats(
   db: D1Database,
   kv: KVNamespace,
-): Promise<{ finalised: number; currentDay: number }> {
-  const finalised = await finaliseCompletedDays(db, kv);
-
+): Promise<{ finalised: number; currentDay: number; backfillError?: unknown }> {
   const currentDay = await computeCurrentDayStats(db);
   await writeDailyStats(db, currentDay);
+
+  // The backfill is the step most likely to be throttled. Its failure must not
+  // stop today's figure from being stored and published, or the chart freezes
+  // for as long as the backfill keeps failing.
+  let finalised = 0;
+  let backfillError: unknown;
+  try {
+    finalised = await finaliseCompletedDays(db, kv);
+  } catch (err) {
+    backfillError = err;
+  }
 
   for (const stat of DAILY_STATS) {
     const rows = await readDailyStats(db, stat);
@@ -443,7 +438,7 @@ async function refreshDailyStats(
     });
   }
 
-  return { finalised, currentDay: currentDay.length };
+  return { finalised, currentDay: currentDay.length, backfillError };
 }
 
 export interface CacheRefreshResult {
@@ -452,14 +447,17 @@ export interface CacheRefreshResult {
   percentiles: number;
   dailyStatsFinalised: number;
   dailyStatsCurrentDay: number;
+  /** One entry per cache that failed, so a caller can tell a quiet run from a broken one. */
+  errors: string[];
   durationMs: number;
 }
 
 /**
  * Rebuilds every derived cache. Called at the end of a sync so the work
  * happens once per run instead of on whichever user request finds the cache
- * expired. Failures are logged and swallowed — a stale cache is not a reason
- * to fail the sync that already wrote its data successfully.
+ * expired. Failures are logged and reported in the result instead of thrown —
+ * a stale cache is not a reason to fail the sync that already wrote its data
+ * successfully.
  */
 export async function refreshDerivedCaches(
   db: D1Database,
@@ -472,33 +470,44 @@ export async function refreshDerivedCaches(
     percentiles: 0,
     dailyStatsFinalised: 0,
     dailyStatsCurrentDay: 0,
+    errors: [],
     durationMs: 0,
+  };
+
+  const recordFailure = (cache: string, err: unknown) => {
+    console.error(`[cache] Failed to refresh ${cache}:`, err);
+    result.errors.push(
+      `${cache}: ${err instanceof Error ? err.message : String(err)}`,
+    );
   };
 
   try {
     result.brands = await refreshBrands(db, kv);
   } catch (err) {
-    console.error("[cache] Failed to refresh brands:", err);
+    recordFailure("brands", err);
   }
 
   try {
     result.fuelTypes = await refreshFuelTypes(db, kv);
   } catch (err) {
-    console.error("[cache] Failed to refresh fuel types:", err);
+    recordFailure("fuel types", err);
   }
 
   try {
     result.percentiles = await refreshPercentiles(db, kv);
   } catch (err) {
-    console.error("[cache] Failed to refresh price percentiles:", err);
+    recordFailure("price percentiles", err);
   }
 
   try {
     const daily = await refreshDailyStats(db, kv);
     result.dailyStatsFinalised = daily.finalised;
     result.dailyStatsCurrentDay = daily.currentDay;
+    if (daily.backfillError !== undefined) {
+      recordFailure("daily stats backfill", daily.backfillError);
+    }
   } catch (err) {
-    console.error("[cache] Failed to refresh daily stats:", err);
+    recordFailure("daily stats", err);
   }
 
   result.durationMs = Date.now() - start;
