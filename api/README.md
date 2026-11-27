@@ -39,7 +39,7 @@ Aggregates that only change when the sync writes are rebuilt at the end of each 
 | Price percentiles      | KV, one key per fuel type |
 | Daily price statistics | `daily_price_stats` in D1 |
 
-Daily statistics are materialised because reconstructing them means reading every price ever recorded. Completed days are written once from price history, in bounded chunks so a cold table fills over several syncs. The current day is taken from the current prices instead, which gives the same answer for a far smaller read, and is rewritten from history once the day is complete.
+Daily statistics are materialised because computing them means looking up the price that every station charged on every day in the range. Completed days are written from price history, in bounded chunks so a cold table fills over several syncs. Each chunk also rewrites the two days before it, so price changes that upstream reports late still reach the stored figures. The current day is taken from the current prices instead, which gives the same answer for a smaller read, and is rewritten from history once the day is complete. Progress is recorded in the `sync_state` table in the same transaction as the rows.
 
 ## Caching
 

@@ -25,7 +25,6 @@
 
 import { PRICE_PERCENTILE_HIGH, PRICE_PERCENTILE_LOW } from "../types";
 import { FUEL_TYPE_NAMES } from "../config";
-import { getLastSync, setLastSync } from "../db/syncMeta";
 
 export interface Brand {
   name: string;
@@ -68,20 +67,21 @@ const STATS_MIN_DATE = "2026-03-25";
 const STATS_MAX_RANGE_DAYS = 365;
 
 /**
- * Completed days are rebuilt from price history in chunks so that a cold
- * daily_price_stats table (or a long outage) heals over several syncs instead
- * of putting one enormous query in front of a single run.
- *
- * A week of rows for six fuel types also fits in one write batch, which D1
- * applies atomically. A larger chunk was left half written when D1 rejected
- * its later batches, and it was then retried in full on every sync without
- * ever advancing.
+ * Days not yet finalised are taken a few at a time so that a cold
+ * daily_price_stats table (or a long outage) heals over several syncs. D1
+ * throttles a database that does too much work inside a 10 second window, and
+ * a backlog that was retried whole on every sync never got through.
  */
-const DAILY_STATS_MAX_BACKFILL_DAYS = 7;
+const DAILY_STATS_MAX_CHUNK_DAYS = 5;
 
-const DAILY_STATS_PROGRESS_KEY = "daily-stats:finalised-through:v1";
+/**
+ * Upstream can report a price change after the day it took effect, when that
+ * day has already been finalised. Each chunk also recomputes this many days
+ * before it so the stored figures absorb those late changes.
+ */
+const DAILY_STATS_REFINALISE_DAYS = 2;
 
-const WRITE_BATCH_SIZE = 100;
+const DAILY_STATS_PROGRESS_KEY = "daily_stats_finalised_through";
 
 export function percentilesCacheKey(fuelType: string): string {
   return `price-percentiles:${fuelType}`;
@@ -155,26 +155,17 @@ export async function computePricePercentiles(
 }
 
 /**
- * Rebuilds both aggregates for a range of completed days from price history.
+ * Computes both aggregates for a range of completed days.
  *
- * Reconstructs which price was in effect at each station on each day, so it
- * has to walk history -- the expensive path, and the reason results are stored
- * rather than recomputed. Callers keep the range short.
+ * A day's figure is built from the price each station charged at the end of
+ * it. That price is found with one index seek per station and fuel type,
+ * starting from the current price list, so the cost follows the number of
+ * stations and not the length of the price history. Walking the history to
+ * rebuild every price period grew with each day of data kept, until D1
+ * refused the work.
  *
- * D1 throttles a database that does too much work inside a 10 second window.
- * A heavier version of this query was followed by rejected writes on every
- * sync, so the query is shaped to stay small as history grows:
- *
- * - The history walk reads only the columns in idx_fuel_prices_unique. Price
- *   and station status are looked up afterwards, for the few periods that
- *   overlap the range instead of for every row ever recorded.
- * - Those periods are materialised before the join against the date series.
- *   Otherwise each date rescans the whole history.
- * - Both statistics come from the same pass.
- *
- * Rows that take effect after the range cannot be in effect during it. They
- * are excluded from the scan; dropping them cannot shorten a period inside the
- * range, only one that already extends past its end.
+ * A station with no price yet on a given day has no row to find and is left
+ * out of that day.
  */
 export async function computeDailyStatsForRange(
   db: D1Database,
@@ -188,46 +179,46 @@ export async function computeDailyStatsForRange(
          UNION ALL
          SELECT DATE(date, '+1 day') FROM dates WHERE date < ?2
        ),
-       price_periods AS (
-         SELECT
-           fp.id,
-           fp.node_id,
-           DATE(fp.price_change_effective_timestamp) AS start_date,
-           COALESCE(
-             DATE(LEAD(fp.price_change_effective_timestamp) OVER (
-               PARTITION BY fp.node_id, fp.fuel_type
-               ORDER BY fp.price_change_effective_timestamp
-             )),
-             DATE('now', '+1 day')
-           ) AS end_date
+       station_fuels AS MATERIALIZED (
+         SELECT fp.node_id, fp.fuel_type
          FROM fuel_prices fp
-         WHERE fp.price_change_effective_timestamp < DATE(?2, '+1 day')
+         JOIN forecourts f ON f.node_id = fp.node_id AND f.is_active = 1
+         WHERE fp.is_latest = 1
        ),
-       periods_in_range AS MATERIALIZED (
-         SELECT fp.fuel_type, fp.price, pp.start_date, pp.end_date
-         FROM price_periods pp
-         JOIN fuel_prices fp ON fp.id = pp.id
-         JOIN forecourts f ON f.node_id = pp.node_id AND f.is_active = 1
-         WHERE pp.end_date > ?1 AND pp.start_date <= ?2
-       ),
-       daily_prices AS (
+       prices_on_date AS MATERIALIZED (
          SELECT
            d.date,
-           pp.fuel_type,
-           pp.price,
-           ROW_NUMBER() OVER by_price AS rn,
-           COUNT(*) OVER (PARTITION BY pp.fuel_type, d.date) AS cnt,
-           PERCENT_RANK() OVER by_price AS pct
+           sf.fuel_type,
+           (
+             SELECT h.price
+             FROM fuel_prices h
+             WHERE h.node_id = sf.node_id
+               AND h.fuel_type = sf.fuel_type
+               AND h.price_change_effective_timestamp < DATE(d.date, '+1 day')
+             ORDER BY h.price_change_effective_timestamp DESC
+             LIMIT 1
+           ) AS price
          FROM dates d
-         JOIN periods_in_range pp ON d.date >= pp.start_date AND d.date < pp.end_date
-         WINDOW by_price AS (PARTITION BY pp.fuel_type, d.date ORDER BY pp.price)
+         CROSS JOIN station_fuels sf
+       ),
+       ranked AS (
+         SELECT
+           date,
+           fuel_type,
+           price,
+           ROW_NUMBER() OVER by_price AS rn,
+           COUNT(*) OVER (PARTITION BY fuel_type, date) AS cnt,
+           PERCENT_RANK() OVER by_price AS pct
+         FROM prices_on_date
+         WHERE price IS NOT NULL
+         WINDOW by_price AS (PARTITION BY fuel_type, date ORDER BY price)
        )
        SELECT
          date,
          fuel_type,
          ROUND(AVG(CASE WHEN rn IN ((cnt + 1) / 2, (cnt + 2) / 2) THEN price END), 1) AS median,
          ROUND(AVG(CASE WHEN pct >= ?3 AND pct <= ?4 THEN price END), 1) AS trimmed_mean
-       FROM daily_prices
+       FROM ranked
        GROUP BY fuel_type, date
        ORDER BY date, fuel_type`,
     )
@@ -268,9 +259,8 @@ function toStoredStats(row: DailyAggregateRow): StoredStat[] {
  *
  * The two agree: a day's figure is built from the price in effect at the end
  * of it, and for today that is exactly the is_latest set. Reading it directly
- * costs one pass over the current prices instead of a pass over every price
- * ever recorded, which is why this runs on every sync while the history path
- * only fills in days it has never seen.
+ * skips the lookup into history, which is why this runs on every sync while
+ * the history path runs once a day.
  *
  * The value is provisional until the day ends -- each sync overwrites it, and
  * the history path later rewrites the day once it is complete.
@@ -303,24 +293,26 @@ async function computeCurrentDayStats(db: D1Database): Promise<StoredStat[]> {
   return rows.results.flatMap((row) => toStoredStats({ date, ...row }));
 }
 
-async function writeDailyStats(
+/**
+ * One statement for any number of rows, so a write either lands whole or not
+ * at all. Row-per-statement batches left a chunk half stored when D1 rejected
+ * the later batches.
+ */
+function insertDailyStats(
   db: D1Database,
   stats: StoredStat[],
-): Promise<void> {
-  if (stats.length === 0) return;
-
-  const statements = stats.map((s) =>
-    db
-      .prepare(
-        `INSERT OR REPLACE INTO daily_price_stats (stat, date, fuel_type, price)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .bind(s.stat, s.date, s.fuel_type, s.price),
-  );
-
-  for (let i = 0; i < statements.length; i += WRITE_BATCH_SIZE) {
-    await db.batch(statements.slice(i, i + WRITE_BATCH_SIZE));
-  }
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT OR REPLACE INTO daily_price_stats (stat, date, fuel_type, price)
+       SELECT
+         value ->> 'stat',
+         value ->> 'date',
+         value ->> 'fuel_type',
+         value ->> 'price'
+       FROM json_each(?)`,
+    )
+    .bind(JSON.stringify(stats));
 }
 
 export async function readDailyStats(
@@ -378,34 +370,41 @@ async function refreshPercentiles(
 }
 
 /**
- * Stores the aggregate for any completed day not yet written, oldest first.
+ * Stores the aggregate for completed days not yet finalised, oldest first.
  *
- * Bounded per run: a cold table catches up over successive syncs rather than
- * running a single query across the entire history.
+ * Bounded per run: a cold table catches up over successive syncs.
  */
-async function finaliseCompletedDays(
-  db: D1Database,
-  kv: KVNamespace,
-): Promise<number> {
-  const now = today();
-  const yesterday = addDays(now, -1);
+async function finaliseCompletedDays(db: D1Database): Promise<number> {
+  const yesterday = addDays(today(), -1);
 
-  // Progress is tracked apart from the table because the table also holds
-  // provisional rows for the current day. Deriving progress from the latest
-  // stored date lets one of those rows jump the backfill past days that were
-  // never written. Delete the key to rebuild everything from STATS_MIN_DATE.
-  const finalisedThrough = await getLastSync(kv, DAILY_STATS_PROGRESS_KEY);
+  // Progress is tracked apart from the stats rows because the table also holds
+  // provisional rows for the current day, which would otherwise look like
+  // finished days. Delete the sync_state row to rebuild everything from
+  // STATS_MIN_DATE.
+  const progress = await db
+    .prepare("SELECT value FROM sync_state WHERE key = ?")
+    .bind(DAILY_STATS_PROGRESS_KEY)
+    .first<{ value: string }>();
 
-  const from = finalisedThrough ? addDays(finalisedThrough, 1) : STATS_MIN_DATE;
-  if (from > yesterday) return 0;
+  const firstPending = progress ? addDays(progress.value, 1) : STATS_MIN_DATE;
+  if (firstPending > yesterday) return 0;
 
-  const chunkEnd = addDays(from, DAILY_STATS_MAX_BACKFILL_DAYS - 1);
+  const reachBack = addDays(firstPending, -DAILY_STATS_REFINALISE_DAYS);
+  const from = reachBack > STATS_MIN_DATE ? reachBack : STATS_MIN_DATE;
+  const chunkEnd = addDays(firstPending, DAILY_STATS_MAX_CHUNK_DAYS - 1);
   const to = chunkEnd < yesterday ? chunkEnd : yesterday;
 
   const stats = await computeDailyStatsForRange(db, from, to);
 
-  await writeDailyStats(db, stats);
-  await setLastSync(kv, DAILY_STATS_PROGRESS_KEY, to);
+  // Batched so the rows and the progress marker commit together. Stored
+  // separately, a failure between the two leaves them disagreeing about which
+  // days are done.
+  await db.batch([
+    insertDailyStats(db, stats),
+    db
+      .prepare("INSERT OR REPLACE INTO sync_state (key, value) VALUES (?, ?)")
+      .bind(DAILY_STATS_PROGRESS_KEY, to),
+  ]);
 
   console.log(
     `[cache] Finalised daily stats for ${from}..${to} (${stats.length} rows)`,
@@ -418,15 +417,14 @@ async function refreshDailyStats(
   kv: KVNamespace,
 ): Promise<{ finalised: number; currentDay: number; backfillError?: unknown }> {
   const currentDay = await computeCurrentDayStats(db);
-  await writeDailyStats(db, currentDay);
+  if (currentDay.length > 0) await insertDailyStats(db, currentDay).run();
 
-  // The backfill is the step most likely to be throttled. Its failure must not
-  // stop today's figure from being stored and published, or the chart freezes
-  // for as long as the backfill keeps failing.
+  // A failed backfill must not stop today's figure from being stored and
+  // published, or the chart freezes for as long as the backfill keeps failing.
   let finalised = 0;
   let backfillError: unknown;
   try {
-    finalised = await finaliseCompletedDays(db, kv);
+    finalised = await finaliseCompletedDays(db);
   } catch (err) {
     backfillError = err;
   }
